@@ -26,6 +26,25 @@ pub struct Config {
   pub apps: Vec<AppConfig>,
   pub policy: Policy,
   pub limits: Option<Limits>,
+  pub schedules: Vec<Schedule>,
+}
+
+/// A `workflow_dispatch` the broker itself triggers on a cron schedule.
+#[derive(Debug, Clone)]
+pub struct Schedule {
+  pub name: String,
+  pub repository: String,
+  /// Workflow file name or numeric ID.
+  pub workflow: String,
+  /// `None`: the repository's default branch.
+  pub git_ref: Option<String>,
+  pub cron: croner::Cron,
+  pub timezone: chrono_tz::Tz,
+  pub inputs: serde_json::Map<String, serde_json::Value>,
+  pub app: String,
+  pub enabled: bool,
+  /// `defaults.owner_ids`: the repository's owner must be one of them.
+  pub owner_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,6 +130,29 @@ struct RawConfig {
   limits: RawLimits,
   #[serde(default)]
   repo_policies: RawRepoPolicies,
+  #[serde(default)]
+  schedules: Vec<RawSchedule>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSchedule {
+  name: String,
+  repository: String,
+  workflow: String,
+  #[serde(rename = "ref")]
+  git_ref: Option<String>,
+  cron: String,
+  timezone: Option<String>,
+  #[serde(default)]
+  inputs: BTreeMap<String, toml::Value>,
+  app: Option<String>,
+  #[serde(default = "enabled_default")]
+  enabled: bool,
+}
+
+fn enabled_default() -> bool {
+  true
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -644,6 +686,15 @@ fn compile(raw: RawConfig) -> Result<Config, String> {
     None => None,
   };
 
+  let mut schedules = Vec::new();
+  for s in raw.schedules {
+    schedules.push(compile_schedule(s, resolve_app, &defaults.owner_ids)?);
+  }
+  unique(schedules.iter().map(|s| s.name.as_str()), "schedule name")?;
+  if !schedules.is_empty() && defaults.owner_ids.is_empty() {
+    return Err("[[schedules]] require defaults.owner_ids".into());
+  }
+
   Ok(Config {
     server,
     issuers,
@@ -654,6 +705,69 @@ fn compile(raw: RawConfig) -> Result<Config, String> {
       replace_repos,
     },
     limits,
+    schedules,
+  })
+}
+
+fn compile_schedule(
+  s: RawSchedule,
+  resolve_app: impl Fn(&Option<String>, &str) -> Result<String, String>,
+  owner_ids: &[u64],
+) -> Result<Schedule, String> {
+  let what = format!("schedule {}", s.name);
+  if !crate::github::valid_full_name(&s.repository) {
+    return Err(format!(
+      "{what}: repository {:?} must be owner/name",
+      s.repository
+    ));
+  }
+  if !crate::github::valid_name(&s.workflow) {
+    return Err(format!("{what}: workflow must be a file name or ID"));
+  }
+  if s.git_ref.as_deref().is_some_and(str::is_empty) {
+    return Err(format!("{what}: ref is empty"));
+  }
+  // Five fields like GitHub's `on: schedule`; no seconds or years.
+  let cron = croner::parser::CronParser::builder()
+    .seconds(croner::parser::Seconds::Disallowed)
+    .year(croner::parser::Year::Disallowed)
+    .build()
+    .parse(&s.cron)
+    .map_err(|e| format!("{what}: cron {:?}: {e}", s.cron))?;
+  let timezone = match &s.timezone {
+    Some(tz) => tz
+      .parse()
+      .map_err(|_| format!("{what}: unknown timezone {tz:?}"))?,
+    None => chrono_tz::UTC,
+  };
+  let mut inputs = serde_json::Map::new();
+  for (k, v) in s.inputs {
+    let v = match v {
+      toml::Value::String(v) => v.into(),
+      toml::Value::Boolean(v) => v.into(),
+      toml::Value::Integer(v) => v.into(),
+      toml::Value::Float(v) => serde_json::Number::from_f64(v)
+        .ok_or_else(|| format!("{what}: input {k} is not a finite number"))?
+        .into(),
+      _ => {
+        return Err(format!(
+          "{what}: input {k} must be a string, bool or number"
+        ));
+      }
+    };
+    inputs.insert(k, v);
+  }
+  Ok(Schedule {
+    app: resolve_app(&s.app, &what)?,
+    name: s.name,
+    repository: s.repository,
+    workflow: s.workflow,
+    git_ref: s.git_ref,
+    cron,
+    timezone,
+    inputs,
+    enabled: s.enabled,
+    owner_ids: owner_ids.to_vec(),
   })
 }
 
@@ -854,6 +968,55 @@ owner_ids = [1]
 permissions = { contents = "read" }
 "#;
 
+  /// A valid schedule with `extra` lines appended (later keys are duplicates, so
+  /// overriding a field means a TOML error unless the field is new).
+  fn sched(extra: &str) -> String {
+    let mut fields = vec![
+      ("name", "'s'"),
+      ("repository", "'o/r'"),
+      ("workflow", "'ci.yml'"),
+      ("cron", "'0 3 * * *'"),
+    ];
+    let mut out = String::from("[[schedules]]\n");
+    if let Some((key, _)) = extra.split_once('=') {
+      fields.retain(|(k, _)| *k != key);
+    }
+    for (k, v) in fields {
+      out.push_str(&format!("{k}={v}\n"));
+    }
+    out.push_str(extra);
+    out
+  }
+
+  #[test]
+  fn schedules() {
+    let cfg = Config::parse(&format!(
+      "{BASE}\n{}\n[[schedules]]\nname='t'\nrepository='o/r'\nworkflow='42'\nref='refs/tags/v1'\ncron='@daily'\ntimezone='Europe/Berlin'\nenabled=false\ninputs={{s='x', b=true, i=1, f=1.5}}",
+      sched("")
+    ))
+    .unwrap();
+    let [s, t] = &cfg.schedules[..] else { panic!() };
+    assert_eq!(s.timezone, chrono_tz::UTC);
+    assert_eq!(s.git_ref, None);
+    assert!(s.enabled && s.inputs.is_empty());
+    assert_eq!(s.app, "main");
+    assert_eq!(s.owner_ids, [1]);
+    assert_eq!(t.timezone, chrono_tz::Europe::Berlin);
+    assert_eq!(t.git_ref.as_deref(), Some("refs/tags/v1"));
+    assert!(!t.enabled);
+    assert_eq!(
+      serde_json::Value::Object(t.inputs.clone()),
+      serde_json::json!({ "s": "x", "b": true, "i": 1, "f": 1.5 })
+    );
+    // Schedules need an owner allow-list.
+    let no_owners = BASE.replace("self_scope = true\nowner_ids = [1]", "");
+    assert!(
+      Config::parse(&format!("{no_owners}\n{}", sched("")))
+        .unwrap_err()
+        .contains("owner_ids")
+    );
+  }
+
   /// Every one of these must be rejected as a whole.
   #[test]
   fn invalid_configs_are_rejected() {
@@ -932,6 +1095,21 @@ permissions = { contents = "read" }
       (
         "environments is dangerous",
         "[[profiles]]\nname='p'\npermissions={environments='write'}",
+      ),
+      ("schedule bad repo", &sched("repository='foo'")),
+      ("schedule bad workflow", &sched("workflow='a/b.yml'")),
+      ("schedule empty ref", &sched("ref=''")),
+      ("schedule bad cron", &sched("cron='61 * * * *'")),
+      ("schedule seconds", &sched("cron='0 0 3 * * *'")),
+      ("schedule bad tz", &sched("timezone='Mars/Base'")),
+      ("schedule table input", &sched("inputs={a={b=1}}")),
+      ("schedule array input", &sched("inputs={a=[1]}")),
+      ("schedule nan input", &sched("inputs={a=nan}")),
+      ("schedule unknown app", &sched("app='nope'")),
+      ("schedule unknown key", &sched("bogus=1")),
+      (
+        "schedule dup name",
+        &format!("{}\n{}", sched(""), sched("")),
       ),
     ];
     for (what, extra) in cases {

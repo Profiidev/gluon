@@ -565,6 +565,67 @@ impl GitHubApp {
     }
     Self::expect_ok("revoke", status, &body)
   }
+
+  /// Trigger a `workflow_dispatch` with a short-lived, always revoked
+  /// `actions: write` token for just this repository. Without `git_ref` the
+  /// default branch is used. Any 4xx except rate limits is `NotInstalled`, so
+  /// only `Upstream`/`RateLimited` are worth retrying. Returns the token hash.
+  pub async fn dispatch_workflow(
+    self: &Arc<Self>,
+    repo: &RepoInfo,
+    full_name: &str,
+    workflow: &str,
+    git_ref: Option<&str>,
+    inputs: &serde_json::Map<String, Value>,
+  ) -> GhResult<String> {
+    let full_name = full_name.to_string();
+    let workflow = workflow.to_string();
+    let git_ref = git_ref.map(str::to_string);
+    let inputs = inputs.clone();
+    let body = json!({
+      "repository_ids": [repo.id],
+      "permissions": { "actions": "write", "metadata": "read" },
+    });
+    self
+      .with_internal_token(repo.installation_id, body, |app, minted| async move {
+        let client_error = |status: StatusCode, r: GhResult<()>| match r {
+          Err(GhError::Upstream(m)) if status.is_client_error() => Err(GhError::NotInstalled(m)),
+          r => r,
+        };
+        let auth = || Auth::Token(&minted.token);
+        let git_ref = match git_ref {
+          Some(r) => r,
+          None => {
+            let (status, body) = app
+              .call(
+                Method::GET,
+                &format!("/repos/{full_name}"),
+                "GET /repos/{o}/{r}",
+                auth(),
+                None,
+              )
+              .await?;
+            client_error(status, Self::expect_ok("repo", status, &body))?;
+            body["default_branch"]
+              .as_str()
+              .ok_or_else(|| GhError::Upstream("repo without default_branch".into()))?
+              .to_string()
+          }
+        };
+        let (status, body) = app
+          .call(
+            Method::POST,
+            &format!("/repos/{full_name}/actions/workflows/{workflow}/dispatches"),
+            "POST /repos/{o}/{r}/actions/workflows/{id}/dispatches",
+            auth(),
+            Some(json!({ "ref": git_ref, "inputs": inputs })),
+          )
+          .await?;
+        client_error(status, Self::expect_ok("dispatch", status, &body))?;
+        Ok(crate::api::token_hash(&minted.token))
+      })
+      .await
+  }
 }
 
 #[cfg(test)]

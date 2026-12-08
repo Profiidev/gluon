@@ -188,9 +188,37 @@ A token never exceeds `requested ∩ rule ∩ installation`. An explicitly reque
 
 `per_repository = "30/min"` (also `/s`, `/h`) and `burst`. The limit is kept per issuer and repository, in memory. In front of it, centaurus applies a per-IP limit (10/s, burst 20).
 
+### `[[schedules]]`
+
+The broker can trigger `workflow_dispatch` runs on a cron schedule:
+
+```toml
+[[schedules]]
+name = "nightly-deploy"
+repository = "Profiidev/infra"
+workflow = "deploy.yml"
+cron = "0 3 * * 1-5"
+timezone = "Europe/Berlin"
+inputs = { environment = "prod", dry_run = false }
+```
+
+| Field        | Meaning                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------- |
+| `name`       | Unique name, used in logs and metrics.                                                            |
+| `repository` | `owner/name`. Its owner must be in `defaults.owner_ids`.                                          |
+| `workflow`   | Workflow file name (`deploy.yml`) or numeric ID. The workflow needs `on: workflow_dispatch`.      |
+| `ref`        | Branch or tag to run on. Default: the repository's default branch.                                |
+| `cron`       | Five fields (minute, hour, day of month, month, day of week) or `@daily` and similar. No seconds. |
+| `timezone`   | IANA name for the cron expression. Default `UTC`.                                                 |
+| `inputs`     | Workflow inputs. Values must be strings, booleans or numbers.                                     |
+| `app`        | Default: `defaults.app`, or the only app.                                                         |
+| `enabled`    | Default `true`.                                                                                   |
+
+Each run mints a token with `actions: write` and `metadata: read` for that one repository, sends the dispatch and revokes the token. The app installation needs the `actions: write` permission. Network errors, 5xx answers and rate limits are retried twice, after 5s and 30s; other 4xx answers are not retried. Runs missed while the broker is down are skipped. A config reload applies schedule changes at once.
+
 ## Operations
 
-- Audit log: one JSON line on stdout per request (`"audit": true`). It holds the caller claims, the requested and granted targets and permissions, rule, app, installation, outcome, reason, expiry, latency and a SHA-256 prefix of the issued token. The subject token, the GitHub token and key material are never logged.
+- Audit log: one JSON line on stdout per request (`"audit": true`). It holds the caller claims, the requested and granted targets and permissions, rule, app, installation, outcome, reason, expiry, latency and a SHA-256 prefix of the issued token. The subject token, the GitHub token and key material are never logged. Each scheduled run also writes one line with `"action": "schedule"`: schedule, repository, workflow, ref, app, outcome (`dispatched` or `error`), attempts, reason, latency and token hash.
 - Metrics:
   - `broker_requests_total{outcome,rule,app}`
   - `broker_request_duration_seconds`
@@ -199,6 +227,7 @@ A token never exceeds `requested ∩ rule ∩ installation`. An explicitly reque
   - `broker_jwks_refresh_total{issuer,result}`
   - `broker_config_reload_total{result}`
   - `broker_replay_rejected_total`
+  - `broker_schedule_runs_total{schedule,result}`
 - Replay protection and rate limits are per process. Run a single replica.
 - Expose only `/api/v1/*` publicly. The chart's ingress does that and requires TLS.
 

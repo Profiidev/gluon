@@ -94,6 +94,8 @@ pub struct AppState {
   pub replay: ReplayCache,
   pub http: reqwest::Client,
   pub config_path: PathBuf,
+  /// Wakes the scheduler after a reload.
+  pub schedules_changed: tokio::sync::Notify,
   /// Key files of the last config that parsed, even if loading it failed, so a
   /// key file that shows up later still triggers a reload.
   watched: Mutex<Vec<PathBuf>>,
@@ -117,6 +119,7 @@ impl AppState {
       replay: replay_cache(),
       http,
       config_path,
+      schedules_changed: tokio::sync::Notify::new(),
     }
   }
 
@@ -130,6 +133,7 @@ impl AppState {
     metrics::counter!("broker_config_reload_total", "result" => label).increment(1);
     let runtime = result?;
     self.runtime.store(Arc::new(runtime));
+    self.schedules_changed.notify_one();
     self.spawn_jwks_fetch();
     info!("configuration reloaded");
     Ok(())
