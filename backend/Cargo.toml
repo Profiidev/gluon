@@ -41,6 +41,8 @@ hex = "0.4.3"
 chrono = { version = "0.4.45", features = ["serde"] }
 ipnet = { version = "2.12.2", features = ["serde"] }
 serde_urlencoded = "0.7.1"
+croner = "5.0.1"
+chrono-tz = "0.10.4"
 
 [lib]
 name = "backend"

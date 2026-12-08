@@ -339,11 +339,25 @@ async fn mount_github(mock: &MockServer, mints: Arc<Mutex<Vec<Value>>>) {
     .respond_with(ResponseTemplate::new(500).set_body_json(json!({ "message": "boom" })))
     .mount(mock)
     .await;
+  // Installation 555's repos; `Profiidev/old` is archived and only listed here.
   Mock::given(method("GET"))
     .and(path("/installation/repositories"))
     .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-      "repositories": [{ "id": 1 }, { "id": 42 }, { "id": 43 }]
+      "repositories": [
+        { "id": 1, "full_name": "Profiidev/foo", "archived": false, "default_branch": "main" },
+        { "id": 42, "full_name": "Profiidev/nix", "archived": false, "default_branch": "trunk" },
+        { "id": 43, "full_name": "Profiidev/other", "archived": false, "default_branch": "main" },
+        { "id": 44, "full_name": "Profiidev/old", "archived": true, "default_branch": "main" },
+      ]
     })))
+    .mount(mock)
+    .await;
+  Mock::given(method("GET"))
+    .and(path("/app/installations"))
+    .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+      { "id": 555, "account": { "id": 100, "login": "Profiidev" } },
+      { "id": 556, "account": { "id": 400, "login": "OtherOrg" } },
+    ])))
     .mount(mock)
     .await;
   Mock::given(method("DELETE"))

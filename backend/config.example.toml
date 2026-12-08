@@ -99,6 +99,27 @@ match = { runner_environment = { eq = "self-hosted" }, repository_id = { in = [
   333333
 ] } }
 
+# Scheduled workflow_dispatch, triggered by the broker itself.
+[[schedules]]
+name = "nightly-deploy"
+repositories = ["Profiidev/infra"]
+workflow = "deploy.yml" # file name or numeric workflow ID
+# ref = "main"          # default: each repository's default branch
+cron = "0 3 * * 1-5" # 5 fields, minute resolution
+timezone = "Europe/Berlin" # default: UTC
+inputs = { environment = "prod", dry_run = false }
+# app = "main"          # default: defaults.app or the only app
+# enabled = false
+
+# Fan-out: every repository with a renovate.yml, except gluon itself.
+[[schedules]]
+name = "renovate"
+repositories = ["Profiidev/*"]
+exclude = ["Profiidev/gluon"]
+workflow = "renovate.yml"
+cron = "0 4 * * *"
+spread = "5s" # pause between two dispatches, default 2s
+
 [limits]
 per_repository = "30/min"
 burst = 10

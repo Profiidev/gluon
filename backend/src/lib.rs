@@ -24,6 +24,7 @@ pub mod github;
 pub mod keys;
 pub mod oidc;
 pub mod policy;
+pub mod schedule;
 mod settings;
 pub mod state;
 
@@ -63,6 +64,7 @@ impl App {
 
     state.spawn_jwks_fetch();
     state::spawn_reloaders(state.clone());
+    schedule::spawn_scheduler(state.clone());
 
     Ok(App {
       app,
