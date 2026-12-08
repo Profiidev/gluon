@@ -8,7 +8,11 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::{config::Schedule, github::GhError, state::AppState};
+use crate::{
+  config::{RepoGlob, Schedule},
+  github::{DispatchResult, GhError, GitHubApp, ListedRepo},
+  state::AppState,
+};
 
 /// Pause before the second and third attempt.
 pub const BACKOFF: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
@@ -59,12 +63,26 @@ pub fn spawn_scheduler(state: Arc<AppState>) {
         let state = state.clone();
         let s = s.clone();
         tokio::spawn(async move {
-          let _ = run_schedule(&state, &s, &BACKOFF).await;
+          run_schedule(&state, &s, &BACKOFF).await;
         });
       }
       after = now;
     }
   });
+}
+
+/// Result of one run; also written as one audit line.
+#[derive(Debug, Default, Serialize)]
+pub struct RunSummary {
+  pub dispatched: Vec<String>,
+  pub skipped: Vec<RepoReason>,
+  pub errors: Vec<RepoReason>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RepoReason {
+  pub repository: String,
+  pub reason: String,
 }
 
 #[derive(Serialize)]
@@ -73,80 +91,126 @@ struct Audit<'a> {
   ts: String,
   action: &'static str,
   schedule: &'a str,
-  repository: &'a str,
   workflow: &'a str,
   #[serde(rename = "ref")]
   git_ref: Option<&'a str>,
   app: &'a str,
   outcome: &'static str,
-  attempts: usize,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  reason: Option<String>,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  token_sha256: Option<String>,
+  #[serde(flatten)]
+  summary: &'a RunSummary,
   latency_ms: u128,
 }
 
-/// Dispatch one run, retrying transient failures after each `backoff` pause.
+/// Dispatch one run into every matching repository. Listing failures are
+/// retried after each `backoff` pause and recorded as an error for `*`.
 /// Emits one audit line and a metric.
-pub async fn run_schedule(
-  state: &AppState,
-  s: &Schedule,
-  backoff: &[Duration],
-) -> Result<(), String> {
+pub async fn run_schedule(state: &AppState, s: &Schedule, backoff: &[Duration]) -> RunSummary {
   let start = Instant::now();
-  let mut attempts = 0;
-  let result = loop {
-    attempts += 1;
-    match dispatch(state, s).await {
-      Err(e @ (GhError::Upstream(_) | GhError::RateLimited)) if attempts <= backoff.len() => {
-        warn!("schedule {}: attempt {attempts} failed: {e:?}", s.name);
-        tokio::time::sleep(backoff[attempts - 1]).await;
+  let mut summary = RunSummary::default();
+  let mut attempt = 0;
+  let targets = loop {
+    match targets(state, s, &mut summary).await {
+      Err(e @ (GhError::Upstream(_) | GhError::RateLimited)) if attempt < backoff.len() => {
+        warn!("schedule {}: listing failed: {e:?}", s.name);
+        tokio::time::sleep(backoff[attempt]).await;
+        attempt += 1;
+        summary = RunSummary::default();
       }
-      r => {
-        break r.map_err(|e| match e {
-          GhError::NotInstalled(m) | GhError::Upstream(m) => m,
-          GhError::RateLimited => "rate limited".into(),
-        });
-      }
+      r => break r,
     }
   };
-  let ok = result.is_ok();
+  match targets {
+    Ok((app, targets)) => {
+      for (installation, repos) in targets {
+        let result = app
+          .dispatch_many(
+            installation,
+            repos.clone(),
+            &s.workflow,
+            s.git_ref.as_deref(),
+            &s.inputs,
+            s.spread,
+            backoff,
+          )
+          .await;
+        match result {
+          Ok(results) => {
+            for (repository, r) in results {
+              match r {
+                DispatchResult::Dispatched => summary.dispatched.push(repository),
+                DispatchResult::Skipped(reason) => {
+                  summary.skipped.push(RepoReason { repository, reason })
+                }
+                DispatchResult::Failed(reason) => {
+                  summary.errors.push(RepoReason { repository, reason })
+                }
+              }
+            }
+          }
+          // Minting failed: nothing in this installation was dispatched.
+          Err(e) => {
+            let reason = reason(e);
+            summary.errors.extend(repos.into_iter().map(|r| RepoReason {
+              repository: r.full_name,
+              reason: reason.clone(),
+            }));
+          }
+        }
+      }
+    }
+    Err(e) => summary.errors.push(RepoReason {
+      repository: "*".into(),
+      reason: reason(e),
+    }),
+  }
+  let ok = summary.errors.is_empty();
   metrics::counter!(
     "broker_schedule_runs_total",
     "schedule" => s.name.clone(),
     "result" => if ok { "ok" } else { "error" }
   )
   .increment(1);
-  let (token_sha256, reason) = match &result {
-    Ok(hash) => (Some(hash.clone()), None),
-    Err(e) => (None, Some(e.clone())),
-  };
   let audit = Audit {
     audit: true,
     ts: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     action: "schedule",
     schedule: &s.name,
-    repository: &s.repository,
     workflow: &s.workflow,
     git_ref: s.git_ref.as_deref(),
     app: &s.app,
-    outcome: if ok { "dispatched" } else { "error" },
-    attempts,
-    reason,
-    token_sha256,
+    outcome: if ok { "ok" } else { "error" },
+    summary: &summary,
     latency_ms: start.elapsed().as_millis(),
   };
   if let Ok(line) = serde_json::to_string(&audit) {
     println!("{line}");
   }
-  if ok {
-    info!("schedule {}: dispatched {}", s.name, s.workflow);
-  }
-  result.map(|_| ())
+  info!(
+    "schedule {}: {} dispatched, {} skipped, {} failed",
+    s.name,
+    summary.dispatched.len(),
+    summary.skipped.len(),
+    summary.errors.len()
+  );
+  summary
 }
 
-async fn dispatch(state: &AppState, s: &Schedule) -> Result<String, GhError> {
+fn reason(e: GhError) -> String {
+  match e {
+    GhError::NotInstalled(m) | GhError::Upstream(m) => m,
+    GhError::RateLimited => "rate limited".into(),
+  }
+}
+
+type Targets = (Arc<GitHubApp>, Vec<(u64, Vec<ListedRepo>)>);
+
+/// Matching, non-archived, non-excluded repositories per installation of an
+/// owner in `owner_ids`. Archived and excluded matches go to `skipped`.
+async fn targets(
+  state: &AppState,
+  s: &Schedule,
+  summary: &mut RunSummary,
+) -> Result<Targets, GhError> {
   let app = state
     .runtime
     .load()
@@ -154,22 +218,40 @@ async fn dispatch(state: &AppState, s: &Schedule) -> Result<String, GhError> {
     .get(&s.app)
     .cloned()
     .ok_or_else(|| GhError::NotInstalled(format!("unknown app {}", s.app)))?;
-  let repo = app.resolve_repo(&s.repository).await?;
-  if !s.owner_ids.contains(&repo.owner_id) {
-    return Err(GhError::NotInstalled(format!(
-      "owner {} of {} not in defaults.owner_ids",
-      repo.owner_id, s.repository
-    )));
+  let matches = |globs: &[RepoGlob], name: &str| globs.iter().any(|g| g.full.is_match(name));
+  let mut out = Vec::new();
+  for inst in app.installations().await? {
+    if !s.owner_ids.contains(&inst.account_id)
+      || !s
+        .repositories
+        .iter()
+        .any(|g| g.owner.is_match(&inst.account_login))
+    {
+      continue;
+    }
+    let mut repos = Vec::new();
+    for repo in app.installation_repos(inst.id).await? {
+      if !matches(&s.repositories, &repo.full_name) {
+        continue;
+      }
+      let skip = if matches(&s.exclude, &repo.full_name) {
+        "excluded"
+      } else if repo.archived {
+        "archived"
+      } else {
+        repos.push(repo);
+        continue;
+      };
+      summary.skipped.push(RepoReason {
+        repository: repo.full_name,
+        reason: skip.into(),
+      });
+    }
+    if !repos.is_empty() {
+      out.push((inst.id, repos));
+    }
   }
-  app
-    .dispatch_workflow(
-      &repo,
-      &s.repository,
-      &s.workflow,
-      s.git_ref.as_deref(),
-      &s.inputs,
-    )
-    .await
+  Ok((app, out))
 }
 
 #[cfg(test)]
@@ -198,8 +280,8 @@ owner_ids = [1]
   #[test]
   fn next_occurrence_respects_timezone() {
     let s = schedules(
-      "[[schedules]]\nname='a'\nrepository='o/r'\nworkflow='w.yml'\ncron='0 3 * * *'\n\
-       [[schedules]]\nname='b'\nrepository='o/r'\nworkflow='w.yml'\ncron='0 3 * * *'\ntimezone='Europe/Berlin'",
+      "[[schedules]]\nname='a'\nrepositories=['o/r']\nworkflow='w.yml'\ncron='0 3 * * *'\n\
+       [[schedules]]\nname='b'\nrepositories=['o/r']\nworkflow='w.yml'\ncron='0 3 * * *'\ntimezone='Europe/Berlin'",
     );
     let after = at("2026-12-08T00:00:00Z");
     assert_eq!(
@@ -222,9 +304,9 @@ owner_ids = [1]
   #[test]
   fn due_and_disabled() {
     let s = schedules(
-      "[[schedules]]\nname='a'\nrepository='o/r'\nworkflow='w.yml'\ncron='*/5 * * * *'\n\
-       [[schedules]]\nname='b'\nrepository='o/r'\nworkflow='w.yml'\ncron='0 * * * *'\n\
-       [[schedules]]\nname='off'\nrepository='o/r'\nworkflow='w.yml'\ncron='* * * * *'\nenabled=false",
+      "[[schedules]]\nname='a'\nrepositories=['o/r']\nworkflow='w.yml'\ncron='*/5 * * * *'\n\
+       [[schedules]]\nname='b'\nrepositories=['o/r']\nworkflow='w.yml'\ncron='0 * * * *'\n\
+       [[schedules]]\nname='off'\nrepositories=['o/r']\nworkflow='w.yml'\ncron='* * * * *'\nenabled=false",
     );
     let after = at("2026-12-08T10:00:00Z");
     assert_eq!(next_occurrence(&s[2], after), None);

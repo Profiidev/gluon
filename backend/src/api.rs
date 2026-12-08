@@ -436,7 +436,7 @@ async fn resolve_targets(
       rule_ids.push(repo_id);
     }
     if rule.grant.target.owner_wide {
-      rule_ids.extend(app.installation_repos(inst).await?);
+      rule_ids.extend(app.installation_repos(inst).await?.iter().map(|r| r.id));
     }
   }
 

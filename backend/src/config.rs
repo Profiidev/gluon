@@ -33,7 +33,11 @@ pub struct Config {
 #[derive(Debug, Clone)]
 pub struct Schedule {
   pub name: String,
-  pub repository: String,
+  /// Repositories to dispatch in; `exclude` wins.
+  pub repositories: Vec<RepoGlob>,
+  pub exclude: Vec<RepoGlob>,
+  /// Pause between two dispatches of one run.
+  pub spread: Duration,
   /// Workflow file name or numeric ID.
   pub workflow: String,
   /// `None`: the repository's default branch.
@@ -45,6 +49,36 @@ pub struct Schedule {
   pub enabled: bool,
   /// `defaults.owner_ids`: the repository's owner must be one of them.
   pub owner_ids: Vec<u64>,
+}
+
+/// `owner/name` glob; `*` does not cross `/`, case-insensitive.
+#[derive(Debug, Clone)]
+pub struct RepoGlob {
+  pub pattern: String,
+  /// Matches the owner part alone, to pick installations before listing repos.
+  pub owner: globset::GlobMatcher,
+  pub full: globset::GlobMatcher,
+}
+
+impl RepoGlob {
+  pub fn parse(pattern: &str) -> Result<RepoGlob, String> {
+    let glob = |p: &str| {
+      globset::GlobBuilder::new(p)
+        .literal_separator(true)
+        .case_insensitive(true)
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|e| format!("repository pattern {pattern:?}: {e}"))
+    };
+    match pattern.split_once('/') {
+      Some((o, n)) if !o.is_empty() && !n.is_empty() && !n.contains('/') => Ok(RepoGlob {
+        pattern: pattern.to_string(),
+        owner: glob(o)?,
+        full: glob(pattern)?,
+      }),
+      _ => Err(format!("repository pattern {pattern:?} must be owner/name")),
+    }
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +172,10 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawSchedule {
   name: String,
-  repository: String,
+  repositories: Vec<String>,
+  #[serde(default)]
+  exclude: Vec<String>,
+  spread: Option<String>,
   workflow: String,
   #[serde(rename = "ref")]
   git_ref: Option<String>,
@@ -715,12 +752,18 @@ fn compile_schedule(
   owner_ids: &[u64],
 ) -> Result<Schedule, String> {
   let what = format!("schedule {}", s.name);
-  if !crate::github::valid_full_name(&s.repository) {
-    return Err(format!(
-      "{what}: repository {:?} must be owner/name",
-      s.repository
-    ));
+  if s.repositories.is_empty() {
+    return Err(format!("{what}: repositories is empty"));
   }
+  let globs = |list: &[String]| {
+    list
+      .iter()
+      .map(|p| RepoGlob::parse(p).map_err(|e| format!("{what}: {e}")))
+      .collect::<Result<Vec<_>, _>>()
+  };
+  let repositories = globs(&s.repositories)?;
+  let exclude = globs(&s.exclude)?;
+  let spread = parse_duration(s.spread.as_deref().unwrap_or("2s"))?;
   if !crate::github::valid_name(&s.workflow) {
     return Err(format!("{what}: workflow must be a file name or ID"));
   }
@@ -760,7 +803,9 @@ fn compile_schedule(
   Ok(Schedule {
     app: resolve_app(&s.app, &what)?,
     name: s.name,
-    repository: s.repository,
+    repositories,
+    exclude,
+    spread,
     workflow: s.workflow,
     git_ref: s.git_ref,
     cron,
@@ -973,7 +1018,7 @@ permissions = { contents = "read" }
   fn sched(extra: &str) -> String {
     let mut fields = vec![
       ("name", "'s'"),
-      ("repository", "'o/r'"),
+      ("repositories", "['o/r']"),
       ("workflow", "'ci.yml'"),
       ("cron", "'0 3 * * *'"),
     ];
@@ -991,7 +1036,7 @@ permissions = { contents = "read" }
   #[test]
   fn schedules() {
     let cfg = Config::parse(&format!(
-      "{BASE}\n{}\n[[schedules]]\nname='t'\nrepository='o/r'\nworkflow='42'\nref='refs/tags/v1'\ncron='@daily'\ntimezone='Europe/Berlin'\nenabled=false\ninputs={{s='x', b=true, i=1, f=1.5}}",
+      "{BASE}\n{}\n[[schedules]]\nname='t'\nrepositories=['*/renovate-*']\nexclude=['Me/renovate-old']\nspread='0s'\nworkflow='42'\nref='refs/tags/v1'\ncron='@daily'\ntimezone='Europe/Berlin'\nenabled=false\ninputs={{s='x', b=true, i=1, f=1.5}}",
       sched("")
     ))
     .unwrap();
@@ -1001,6 +1046,13 @@ permissions = { contents = "read" }
     assert!(s.enabled && s.inputs.is_empty());
     assert_eq!(s.app, "main");
     assert_eq!(s.owner_ids, [1]);
+    assert_eq!(s.spread, Duration::from_secs(2));
+    assert_eq!(t.spread, Duration::ZERO);
+    let glob = &t.repositories[0];
+    assert!(glob.owner.is_match("anyone"));
+    assert!(glob.full.is_match("Me/Renovate-Config"));
+    assert!(!glob.full.is_match("Me/sub/renovate-x"));
+    assert!(t.exclude[0].full.is_match("me/renovate-old"));
     assert_eq!(t.timezone, chrono_tz::Europe::Berlin);
     assert_eq!(t.git_ref.as_deref(), Some("refs/tags/v1"));
     assert!(!t.enabled);
@@ -1096,7 +1148,13 @@ permissions = { contents = "read" }
         "environments is dangerous",
         "[[profiles]]\nname='p'\npermissions={environments='write'}",
       ),
-      ("schedule bad repo", &sched("repository='foo'")),
+      ("schedule bad repo", &sched("repositories=['foo']")),
+      ("schedule nested repo", &sched("repositories=['a/b/c']")),
+      ("schedule bad glob", &sched("repositories=['a/[']")),
+      ("schedule bad exclude", &sched("exclude=['x']")),
+      ("schedule no repos", &sched("repositories=[]")),
+      ("schedule old field", &sched("repository='o/r'")),
+      ("schedule bad spread", &sched("spread='2'")),
       ("schedule bad workflow", &sched("workflow='a/b.yml'")),
       ("schedule empty ref", &sched("ref=''")),
       ("schedule bad cron", &sched("cron='61 * * * *'")),

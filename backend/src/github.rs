@@ -45,6 +45,31 @@ pub struct RepoInfo {
   pub installation_id: u64,
 }
 
+/// One entry of `GET /installation/repositories`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ListedRepo {
+  pub id: u64,
+  pub full_name: String,
+  #[serde(default)]
+  pub archived: bool,
+  #[serde(default)]
+  pub default_branch: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallationInfo {
+  pub id: u64,
+  pub account_id: u64,
+  pub account_login: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchResult {
+  Dispatched,
+  Skipped(String),
+  Failed(String),
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MintedRepo {
   pub id: u64,
@@ -455,8 +480,11 @@ impl GitHubApp {
     Ok(info)
   }
 
-  /// All repository IDs of an installation (owner-wide targets).
-  pub async fn installation_repos(self: &Arc<Self>, installation_id: u64) -> GhResult<Vec<u64>> {
+  /// All repositories of an installation (owner-wide targets, schedules).
+  pub async fn installation_repos(
+    self: &Arc<Self>,
+    installation_id: u64,
+  ) -> GhResult<Vec<ListedRepo>> {
     // shortcut: listing needs an installation token without repository_ids; it is
     // metadata-only, never returned to a caller and always revoked.
     let body = json!({ "permissions": { "metadata": "read" } });
@@ -475,7 +503,11 @@ impl GitHubApp {
             .await?;
           Self::expect_ok("installation repos", status, &body)?;
           let repos = body["repositories"].as_array().cloned().unwrap_or_default();
-          ids.extend(repos.iter().filter_map(|r| r["id"].as_u64()));
+          ids.extend(
+            repos
+              .iter()
+              .filter_map(|r| serde_json::from_value::<ListedRepo>(r.clone()).ok()),
+          );
           if repos.len() < 100 {
             break;
           }
@@ -566,65 +598,144 @@ impl GitHubApp {
     Self::expect_ok("revoke", status, &body)
   }
 
-  /// Trigger a `workflow_dispatch` with a short-lived, always revoked
-  /// `actions: write` token for just this repository. Without `git_ref` the
-  /// default branch is used. Any 4xx except rate limits is `NotInstalled`, so
-  /// only `Upstream`/`RateLimited` are worth retrying. Returns the token hash.
-  pub async fn dispatch_workflow(
+  /// Every installation of the App.
+  pub async fn installations(&self) -> GhResult<Vec<InstallationInfo>> {
+    let mut out = Vec::new();
+    for page in 1.. {
+      let (status, body) = self
+        .call(
+          Method::GET,
+          &format!("/app/installations?per_page=100&page={page}"),
+          "GET /app/installations",
+          Auth::App,
+          None,
+        )
+        .await?;
+      Self::expect_ok("installations", status, &body)?;
+      let list = body.as_array().cloned().unwrap_or_default();
+      out.extend(list.iter().filter_map(|i| {
+        Some(InstallationInfo {
+          id: i["id"].as_u64()?,
+          account_id: i["account"]["id"].as_u64()?,
+          account_login: i["account"]["login"].as_str()?.to_string(),
+        })
+      }));
+      if list.len() < 100 {
+        break;
+      }
+    }
+    Ok(out)
+  }
+
+  /// Trigger `workflow_dispatch` in each repository of one installation with
+  /// one short-lived, always revoked `actions: write` token per 500 repos
+  /// (GitHub's `repository_ids` limit). Without `git_ref` each repository's
+  /// default branch is used. Network errors, 5xx and rate limits are retried
+  /// after each `backoff` pause; `spread` separates two dispatches.
+  #[allow(clippy::too_many_arguments)]
+  pub async fn dispatch_many(
     self: &Arc<Self>,
-    repo: &RepoInfo,
-    full_name: &str,
+    installation_id: u64,
+    repos: Vec<ListedRepo>,
     workflow: &str,
     git_ref: Option<&str>,
     inputs: &serde_json::Map<String, Value>,
-  ) -> GhResult<String> {
-    let full_name = full_name.to_string();
-    let workflow = workflow.to_string();
-    let git_ref = git_ref.map(str::to_string);
-    let inputs = inputs.clone();
-    let body = json!({
-      "repository_ids": [repo.id],
-      "permissions": { "actions": "write", "metadata": "read" },
-    });
-    self
-      .with_internal_token(repo.installation_id, body, |app, minted| async move {
-        let client_error = |status: StatusCode, r: GhResult<()>| match r {
-          Err(GhError::Upstream(m)) if status.is_client_error() => Err(GhError::NotInstalled(m)),
-          r => r,
-        };
-        let auth = || Auth::Token(&minted.token);
-        let git_ref = match git_ref {
-          Some(r) => r,
-          None => {
-            let (status, body) = app
-              .call(
-                Method::GET,
-                &format!("/repos/{full_name}"),
-                "GET /repos/{o}/{r}",
-                auth(),
-                None,
+    spread: Duration,
+    backoff: &[Duration],
+  ) -> GhResult<Vec<(String, DispatchResult)>> {
+    let mut out = Vec::new();
+    for chunk in repos.chunks(500) {
+      let chunk = chunk.to_vec();
+      let body = json!({
+        "repository_ids": chunk.iter().map(|r| r.id).collect::<Vec<_>>(),
+        "permissions": { "actions": "write", "metadata": "read" },
+      });
+      let (workflow, git_ref, inputs, backoff) = (
+        workflow.to_string(),
+        git_ref.map(str::to_string),
+        inputs.clone(),
+        backoff.to_vec(),
+      );
+      let first = out.is_empty();
+      let results = self
+        .with_internal_token(installation_id, body, move |app, minted| async move {
+          let mut results = Vec::new();
+          for (i, repo) in chunk.into_iter().enumerate() {
+            if i > 0 || !first {
+              tokio::time::sleep(spread).await;
+            }
+            let git_ref = git_ref
+              .clone()
+              .unwrap_or_else(|| repo.default_branch.clone());
+            let result = app
+              .dispatch_one(
+                &minted.token,
+                &repo.full_name,
+                &workflow,
+                &git_ref,
+                &inputs,
+                &backoff,
               )
-              .await?;
-            client_error(status, Self::expect_ok("repo", status, &body))?;
-            body["default_branch"]
-              .as_str()
-              .ok_or_else(|| GhError::Upstream("repo without default_branch".into()))?
-              .to_string()
+              .await;
+            results.push((repo.full_name, result));
           }
-        };
-        let (status, body) = app
-          .call(
-            Method::POST,
-            &format!("/repos/{full_name}/actions/workflows/{workflow}/dispatches"),
-            "POST /repos/{o}/{r}/actions/workflows/{id}/dispatches",
-            auth(),
-            Some(json!({ "ref": git_ref, "inputs": inputs })),
-          )
-          .await?;
-        client_error(status, Self::expect_ok("dispatch", status, &body))?;
-        Ok(crate::api::token_hash(&minted.token))
-      })
-      .await
+          Ok(results)
+        })
+        .await?;
+      out.extend(results);
+    }
+    Ok(out)
+  }
+
+  async fn dispatch_one(
+    &self,
+    token: &str,
+    full_name: &str,
+    workflow: &str,
+    git_ref: &str,
+    inputs: &serde_json::Map<String, Value>,
+    backoff: &[Duration],
+  ) -> DispatchResult {
+    let mut attempt = 0;
+    loop {
+      let result = self
+        .call(
+          Method::POST,
+          &format!("/repos/{full_name}/actions/workflows/{workflow}/dispatches"),
+          "POST /repos/{o}/{r}/actions/workflows/{id}/dispatches",
+          Auth::Token(token),
+          Some(json!({ "ref": git_ref, "inputs": inputs })),
+        )
+        .await
+        .and_then(|(status, body)| Self::expect_ok("dispatch", status, &body));
+      let retryable = match &result {
+        Ok(_) => return DispatchResult::Dispatched,
+        Err(GhError::NotInstalled(m)) if m.starts_with("dispatch: 404") => {
+          return DispatchResult::Skipped("workflow not found".into());
+        }
+        Err(GhError::NotInstalled(m))
+          if m.starts_with("dispatch: 422") && m.contains("disabled") =>
+        {
+          return DispatchResult::Skipped("workflow disabled".into());
+        }
+        Err(GhError::RateLimited) => true,
+        Err(GhError::Upstream(m)) => !m.starts_with("dispatch: 4"),
+        Err(GhError::NotInstalled(_)) => false,
+      };
+      let reason = match result {
+        Err(GhError::NotInstalled(m) | GhError::Upstream(m)) => m,
+        _ => "rate limited".into(),
+      };
+      if !retryable || attempt >= backoff.len() {
+        return DispatchResult::Failed(reason);
+      }
+      warn!(
+        "dispatch {full_name}: attempt {} failed: {reason}",
+        attempt + 1
+      );
+      tokio::time::sleep(backoff[attempt]).await;
+      attempt += 1;
+    }
   }
 }
 

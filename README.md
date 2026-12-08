@@ -190,35 +190,51 @@ A token never exceeds `requested ∩ rule ∩ installation`. An explicitly reque
 
 ### `[[schedules]]`
 
-The broker can trigger `workflow_dispatch` runs on a cron schedule:
+The broker can trigger `workflow_dispatch` runs on a cron schedule, in one repository or in every repository that matches a pattern:
 
 ```toml
 [[schedules]]
 name = "nightly-deploy"
-repository = "Profiidev/infra"
+repositories = ["Profiidev/infra"]
 workflow = "deploy.yml"
 cron = "0 3 * * 1-5"
 timezone = "Europe/Berlin"
 inputs = { environment = "prod", dry_run = false }
+
+# Every repository with a renovate.yml.
+[[schedules]]
+name = "renovate"
+repositories = ["Profiidev/*"]
+exclude = ["Profiidev/gluon"]
+workflow = "renovate.yml"
+cron = "0 4 * * *"
 ```
 
-| Field        | Meaning                                                                                           |
-| ------------ | ------------------------------------------------------------------------------------------------- |
-| `name`       | Unique name, used in logs and metrics.                                                            |
-| `repository` | `owner/name`. Its owner must be in `defaults.owner_ids`.                                          |
-| `workflow`   | Workflow file name (`deploy.yml`) or numeric ID. The workflow needs `on: workflow_dispatch`.      |
-| `ref`        | Branch or tag to run on. Default: the repository's default branch.                                |
-| `cron`       | Five fields (minute, hour, day of month, month, day of week) or `@daily` and similar. No seconds. |
-| `timezone`   | IANA name for the cron expression. Default `UTC`.                                                 |
-| `inputs`     | Workflow inputs. Values must be strings, booleans or numbers.                                     |
-| `app`        | Default: `defaults.app`, or the only app.                                                         |
-| `enabled`    | Default `true`.                                                                                   |
+| Field          | Meaning                                                                                                 |
+| -------------- | ------------------------------------------------------------------------------------------------------- |
+| `name`         | Unique name, used in logs and metrics.                                                                  |
+| `repositories` | `owner/name` globs, both parts may contain wildcards (`*/*`). Case-insensitive; `*` does not cross `/`. |
+| `exclude`      | Globs to leave out. Default none.                                                                       |
+| `workflow`     | Workflow file name (`deploy.yml`) or numeric ID. The workflow needs `on: workflow_dispatch`.            |
+| `ref`          | Branch or tag to run on. Default: each repository's default branch.                                     |
+| `cron`         | Five fields (minute, hour, day of month, month, day of week) or `@daily` and similar. No seconds.       |
+| `timezone`     | IANA name for the cron expression. Default `UTC`.                                                       |
+| `inputs`       | Workflow inputs. Values must be strings, booleans or numbers, and every key must exist in the workflow. |
+| `spread`       | Pause between two dispatches of one run. Default `2s`.                                                  |
+| `app`          | Default: `defaults.app`, or the only app.                                                               |
+| `enabled`      | Default `true`.                                                                                         |
 
-Each run mints a token with `actions: write` and `metadata: read` for that one repository, sends the dispatch and revokes the token. The app installation needs the `actions: write` permission. Network errors, 5xx answers and rate limits are retried twice, after 5s and 30s; other 4xx answers are not retried. Runs missed while the broker is down are skipped. A config reload applies schedule changes at once.
+On each run the broker lists the App's installations, keeps those whose account matches the owner part of a pattern and is in `defaults.owner_ids`, and lists their repositories. Per installation it mints one token with `actions: write` and `metadata: read` for the matching repositories, dispatches one after the other and revokes the token. The app installation needs the `actions: write` permission.
+
+- Skipped: archived and excluded repositories, repositories without the workflow file (404) and disabled workflows.
+- Errors: any other 4xx, for example a workflow without a `workflow_dispatch` trigger or unknown inputs. They are not retried.
+- Network errors, 5xx answers and rate limits are retried twice, after 5s and 30s.
+- A pattern list that matches nothing is not an error.
+- Runs missed while the broker is down are skipped. A config reload applies schedule changes at once.
 
 ## Operations
 
-- Audit log: one JSON line on stdout per request (`"audit": true`). It holds the caller claims, the requested and granted targets and permissions, rule, app, installation, outcome, reason, expiry, latency and a SHA-256 prefix of the issued token. The subject token, the GitHub token and key material are never logged. Each scheduled run also writes one line with `"action": "schedule"`: schedule, repository, workflow, ref, app, outcome (`dispatched` or `error`), attempts, reason, latency and token hash.
+- Audit log: one JSON line on stdout per request (`"audit": true`). It holds the caller claims, the requested and granted targets and permissions, rule, app, installation, outcome, reason, expiry, latency and a SHA-256 prefix of the issued token. The subject token, the GitHub token and key material are never logged. Each scheduled run also writes one line with `"action": "schedule"`: schedule, workflow, ref, app, outcome (`ok` or `error`), `dispatched` repositories, `skipped` and `errors` (each with repository and reason) and latency.
 - Metrics:
   - `broker_requests_total{outcome,rule,app}`
   - `broker_request_duration_seconds`
