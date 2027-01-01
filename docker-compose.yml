@@ -1,6 +1,6 @@
 services:
   backend:
-    image: ghcr.io/profiidev/images/rust-musl-watch:main@sha256:5ca814ff5dbed97f7a08efd16612e7a94306b099c3d204fcff715ff2d6952960
+    image: ghcr.io/profiidev/images/rust-musl-watch:main@sha256:cb3003198f81e153990081d219376e274365f244a21000140e5abdf90c27013f
     user: '${HOST_UID:-0}:${HOST_GID:-0}'
     volumes:
       - ./backend:/app
