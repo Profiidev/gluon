@@ -53,14 +53,14 @@ jobs:
           sudo chown -R 12021:0 /tmp/renovate/
           ls -R $cache_dir
 
-      - uses: profiidev/gluon@d715c4a8bd804db764307ad041e73c1c60ec7382 # v0
+      - uses: profiidev/gluon@8b1f9f7999880d9ce827944899f971d2a9d781ba # v0
         id: gluon
         if: env.HAS_COMMIT_BOT_KEY != 'true'
         with:
           url: https://gluon.profidev.io
           profile: renovate
       # Fallback while the broker is down: re-add the COMMIT_BOT_PRIVATE_KEY secret.
-      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         id: app-token
         if: env.HAS_COMMIT_BOT_KEY == 'true'
         with:
